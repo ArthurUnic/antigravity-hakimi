@@ -1934,6 +1934,59 @@ function resetRemoteTokenSyncCollectorStateForTest() {
   cachedLocalTokenBase = null;
 }
 
+function discoverT3AntigravityAcpDirs(t3HomeDir) {
+  if (!t3HomeDir || typeof t3HomeDir !== 'string') return [];
+  const providersDir = path.join(t3HomeDir, 'userdata', 'providers', 'antigravity');
+  if (!fs.existsSync(providersDir)) return [];
+  const dirs = [];
+  try {
+    for (const entry of fs.readdirSync(providersDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const acpDir = path.join(providersDir, entry.name, 'antigravity-acp');
+      try {
+        if (fs.existsSync(acpDir) && fs.statSync(acpDir).isDirectory()) {
+          dirs.push(acpDir);
+        }
+      } catch {}
+    }
+  } catch {}
+  return dirs;
+}
+
+function collectLocalCliDataDirs(home, agDir, agCliDir, options = {}) {
+  const candidates = [];
+  if (agCliDir) candidates.push(agCliDir);
+
+  let t3HomeDir = null;
+  if (options.t3HomeDir !== undefined) {
+    t3HomeDir = options.t3HomeDir;
+  } else if (!options.agDir && !options.agCliDir) {
+    t3HomeDir = process.env.T3CODE_HOME || path.join(home, '.t3');
+  }
+  if (t3HomeDir) {
+    candidates.push(...discoverT3AntigravityAcpDirs(t3HomeDir));
+  }
+  if (Array.isArray(options.extraCliDirs)) {
+    for (const d of options.extraCliDirs) {
+      if (typeof d === 'string' && d.trim()) candidates.push(d.trim());
+    }
+  }
+
+  const seen = new Set();
+  if (agDir) {
+    try { seen.add(fs.existsSync(agDir) ? fs.realpathSync(agDir) : path.resolve(agDir)); } catch { seen.add(path.resolve(agDir)); }
+  }
+  const result = [];
+  for (const dir of candidates) {
+    let key;
+    try { key = fs.existsSync(dir) ? fs.realpathSync(dir) : path.resolve(dir); } catch { key = path.resolve(dir); }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(dir);
+  }
+  return result;
+}
+
 async function collectTokenHistoryAsync(options = {}) {
   if (options && options.remoteUserStatusOptions && typeof options.remoteUserStatusOptions.requestFn === 'function') {
     const {
@@ -2221,6 +2274,7 @@ async function collectTokenHistoryAsync(options = {}) {
     const home = process.env.USERPROFILE || os.homedir();
   const agDir = options.agDir || process.env.AG_DIR || path.join(home, '.gemini', 'antigravity');
   const agCliDir = options.agCliDir || process.env.AG_CLI_DIR || path.join(home, '.gemini', 'antigravity-cli');
+  const cliDataDirs = collectLocalCliDataDirs(home, agDir, agCliDir, options);
 
   const brainDir = path.join(agDir, 'brain');
   const convDir = path.join(agDir, 'conversations');
@@ -2294,8 +2348,11 @@ async function collectTokenHistoryAsync(options = {}) {
   };
 
   desktopPbCount = scanSessionDir(convDir, false);
-  if (fs.existsSync(path.join(agCliDir, 'conversations'))) {
-    cliPbCount = scanSessionDir(path.join(agCliDir, 'conversations'), true);
+  for (const cliDir of cliDataDirs) {
+    const cliConvDir = path.join(cliDir, 'conversations');
+    if (fs.existsSync(cliConvDir)) {
+      cliPbCount += scanSessionDir(cliConvDir, true);
+    }
   }
 
   // 4. 双目录遍历扫描 transcript.jsonl（跳过 steps/scratch 重型目录，软链接与环路去重）
@@ -2349,8 +2406,11 @@ async function collectTokenHistoryAsync(options = {}) {
   };
 
   walkTranscripts(brainDir, 'desktop');
-  if (fs.existsSync(path.join(agCliDir, 'brain'))) {
-    walkTranscripts(path.join(agCliDir, 'brain'), 'cli');
+  for (const cliDir of cliDataDirs) {
+    const cliBrainDir = path.join(cliDir, 'brain');
+    if (fs.existsSync(cliBrainDir)) {
+      walkTranscripts(cliBrainDir, 'cli');
+    }
   }
 
   // 5. 结构化 JSON 解析 transcript.jsonl（基于 size+mtimeMs 单文件增量缓存，去重并汇总）
@@ -3001,6 +3061,7 @@ module.exports = {
   parseAvailableModelsResponse,
   mergeModelCapabilitiesIntoConfigs,
   fetchUserStatusFromHost,
+  discoverT3AntigravityAcpDirs,
   collectTokenHistory,
   collectTokenHistoryAsync,
   TOKEN_HISTORY_CACHE_TTL_MS,

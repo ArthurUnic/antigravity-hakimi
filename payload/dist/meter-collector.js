@@ -267,32 +267,108 @@ function isCompanionOrTempFile(fileName) {
 // 尝试安全读取 LanguageServer 的 GetUserStatus
 
 // ============================================================================
-// 逐请求已计价账本持久化、合成数据隔离与幂等入账
+// 逐请求调用明细持久化（快照 + 增量追加日志）、合成数据隔离与幂等入账
 // ============================================================================
 let cachedLedger = null;
-let pendingLedgerFlushTimer = null;
-let pendingLedgerDraft = null;
-let lastLedgerFlushAt = 0;
-const STREAMING_LEDGER_DEBOUNCE_MS = 1500;
-const STREAMING_LEDGER_MAX_DELAY_MS = 2500;
+let pendingInitialCompaction = false;
+const pendingStreamingCalls = new Map();
+const LEDGER_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const LEDGER_JOURNAL_COMPACT_BYTES = 1024 * 1024;
+const LEDGER_LEGACY_PRUNE_COMPACT_THRESHOLD = 500;
+
+function getPricingLedgerJournalPath(ledgerPath) {
+  return String(ledgerPath).replace(/\.json$/i, '') + '.journal.ndjson';
+}
+
+function readLedgerJournalEntries(journalPath) {
+  if (!journalPath || !fs.existsSync(journalPath)) {
+    return { exists: false, bytes: 0, entries: [] };
+  }
+  try {
+    const raw = fs.readFileSync(journalPath, 'utf8');
+    const bytes = Buffer.byteLength(raw, 'utf8');
+    const entries = [];
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed.id === 'string' && parsed.id && parsed.call && typeof parsed.call === 'object') {
+          entries.push({ id: parsed.id, call: parsed.call });
+        }
+      } catch {
+        // 忽略尾行截断或单行损坏，避免破坏整份账本
+      }
+    }
+    return { exists: true, bytes, entries };
+  } catch {
+    return { exists: true, bytes: 0, entries: [] };
+  }
+}
+
+function appendLedgerJournalCalls(ledgerPath, upsertedCalls) {
+  if (!upsertedCalls || upsertedCalls.size === 0) {
+    return { ok: true, bytesWritten: 0, journalBytes: 0 };
+  }
+  const journalPath = getPricingLedgerJournalPath(ledgerPath);
+  try {
+    fs.mkdirSync(path.dirname(journalPath), { recursive: true });
+    const lines = [];
+    for (const [id, call] of upsertedCalls.entries()) {
+      lines.push(JSON.stringify({ id, call }));
+    }
+    const payload = lines.join('\n') + '\n';
+    fs.appendFileSync(journalPath, payload, 'utf8');
+    const journalBytes = fs.statSync(journalPath).size;
+    return { ok: true, bytesWritten: Buffer.byteLength(payload, 'utf8'), journalBytes };
+  } catch (err) {
+    return { ok: false, phase: 'append_journal', error: err?.message || '追加账本日志失败' };
+  }
+}
+
+function pruneExpiredLedgerCalls(calls, retentionMs = LEDGER_RETENTION_MS) {
+  if (!calls || typeof calls !== 'object') return { calls: {}, prunedCount: 0 };
+  const entries = Object.entries(calls);
+  if (!entries.length || !Number.isFinite(retentionMs) || retentionMs <= 0) {
+    return { calls, prunedCount: 0 };
+  }
+  let maxTs = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const ts = getCallSortTimestamp(entries[i][1]);
+    if (ts > maxTs) maxTs = ts;
+  }
+  if (maxTs <= 0) return { calls, prunedCount: 0 };
+  const cutoffMs = maxTs - retentionMs;
+  const kept = {};
+  let prunedCount = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const [id, rec] = entries[i];
+    if (!rec || typeof rec !== 'object') {
+      prunedCount++;
+      continue;
+    }
+    if (hasSpeedMetrics(rec) || getCallSortTimestamp(rec) >= cutoffMs) {
+      kept[id] = rec;
+    } else {
+      prunedCount++;
+    }
+  }
+  return { calls: prunedCount > 0 ? kept : calls, prunedCount };
+}
 
 function flushPricingLedger() {
-  if (pendingLedgerFlushTimer) {
-    clearTimeout(pendingLedgerFlushTimer);
-    pendingLedgerFlushTimer = null;
-  }
-  if (!pendingLedgerDraft) {
+  if (pendingStreamingCalls.size === 0) {
     return { ok: true, flushed: false };
   }
-  const toSave = pendingLedgerDraft;
-  pendingLedgerDraft = null;
-  const saveRes = savePricingLedger(toSave);
-  if (saveRes.ok) {
-    lastLedgerFlushAt = Date.now();
-  } else {
-    pendingLedgerDraft = toSave;
+  if (cachedLedger && cachedLedger.__corrupted) {
+    return { ok: false, flushed: false, error: '原账本数据已损坏且未从备份恢复，已阻止写入' };
   }
-  return { ...saveRes, flushed: Boolean(saveRes.ok) };
+  const p = getPricingLedgerPath();
+  const res = appendLedgerJournalCalls(p, pendingStreamingCalls);
+  if (res.ok) {
+    pendingStreamingCalls.clear();
+  }
+  return { ...res, flushed: Boolean(res.ok) };
 }
 
 function isSyntheticCall(callId, call = {}) {
@@ -322,15 +398,23 @@ function getPricingLedgerPath(overridePathOrDir) {
 
 function quarantineSyntheticCalls(overridePathOrDir) {
   const p = getPricingLedgerPath(overridePathOrDir);
+  const journalPath = getPricingLedgerJournalPath(p);
   const qPath = p.replace('pricing_ledger_v1.json', 'pricing_ledger_quarantine.json');
-  if (!fs.existsSync(p)) return { quarantinedCount: 0 };
+  if (!fs.existsSync(p) && !fs.existsSync(journalPath)) return { quarantinedCount: 0 };
 
   try {
-    const readRes = safeReadJsonSync(p, null);
-    if (!readRes.ok || !readRes.data || typeof readRes.data !== 'object') {
-      return { quarantinedCount: 0 };
+    let raw = { version: '1.0.0', updatedAt: '', calls: {} };
+    if (fs.existsSync(p)) {
+      const readRes = safeReadJsonSync(p, null);
+      if (!readRes.ok || !readRes.data || typeof readRes.data !== 'object') {
+        return { quarantinedCount: 0 };
+      }
+      raw = { ...readRes.data, calls: { ...(readRes.data.calls || {}) } };
     }
-    const raw = readRes.data;
+    const journal = readLedgerJournalEntries(journalPath);
+    for (const item of journal.entries) {
+      raw.calls[item.id] = item.call;
+    }
     const calls = raw.calls || {};
     const quarantined = {};
     const kept = {};
@@ -357,8 +441,8 @@ function quarantineSyntheticCalls(overridePathOrDir) {
 
       raw.calls = kept;
       raw.updatedAt = new Date().toISOString();
-      const saveRes = safeWriteJsonSync(p, raw);
-      if (saveRes.ok && cachedLedger && cachedLedger.calls) {
+      const saveRes = savePricingLedger(raw, overridePathOrDir);
+      if (saveRes.ok && !overridePathOrDir && cachedLedger && cachedLedger.calls) {
         cachedLedger.calls = kept;
       }
     }
@@ -371,17 +455,13 @@ function quarantineSyntheticCalls(overridePathOrDir) {
 function loadPricingLedger(overridePathOrDir) {
   if (!overridePathOrDir && cachedLedger && !cachedLedger.__corrupted) return cachedLedger;
   const p = getPricingLedgerPath(overridePathOrDir);
+  const journalPath = getPricingLedgerJournalPath(p);
   const def = { version: '1.0.0', updatedAt: '', calls: {} };
   const bakPath = p.replace(/\.json$/i, '') + '.bak.json';
   const readRes = safeReadJsonSync(p, null, {
     backupPath: bakPath,
     validate: (data) => data && typeof data === 'object' && typeof data.calls === 'object'
   });
-
-  if (!readRes.exists) {
-    if (!overridePathOrDir) cachedLedger = def;
-    return def;
-  }
 
   if (readRes.corrupted && !readRes.recoveredFromBackup) {
     // 文件存在但损坏且无备份可恢复，绝不能当作正常空数据覆盖
@@ -395,8 +475,27 @@ function loadPricingLedger(overridePathOrDir) {
     };
   }
 
-  const raw = readRes.data || def;
-  const ledger = { version: raw.version || '1.0.0', updatedAt: raw.updatedAt || '', calls: raw.calls || {} };
+  const journal = readLedgerJournalEntries(journalPath);
+  if (!readRes.exists && !journal.exists) {
+    if (!overridePathOrDir) {
+      cachedLedger = def;
+      pendingInitialCompaction = false;
+    }
+    return def;
+  }
+
+  const raw = readRes.exists && readRes.data ? readRes.data : def;
+  const calls = { ...(raw.calls || {}) };
+  let latestUpdatedAt = raw.updatedAt || '';
+  for (const item of journal.entries) {
+    calls[item.id] = item.call;
+    if (item.call.updatedAt) {
+      const iso = new Date(item.call.updatedAt).toISOString();
+      if (!latestUpdatedAt || iso > latestUpdatedAt) latestUpdatedAt = iso;
+    }
+  }
+
+  const ledger = { version: raw.version || '1.0.0', updatedAt: latestUpdatedAt, calls };
   let hasSynthetic = false;
   for (const [id, call] of Object.entries(ledger.calls)) {
     if (isSyntheticCall(id, call)) {
@@ -413,16 +512,20 @@ function loadPricingLedger(overridePathOrDir) {
     }
   }
 
-  // 正常落盘数据建立自动滚动备份，供损坏时恢复
-  if (!readRes.corrupted && fs.existsSync(p)) {
+  // 仅在缺失备份时创建初始滚动备份，避免加载期随机整文件复制写盘
+  if (!readRes.corrupted && fs.existsSync(p) && !fs.existsSync(bakPath)) {
     try {
-      if (!fs.existsSync(bakPath) || Math.random() < 0.1) {
-        fs.copyFileSync(p, bakPath);
-      }
+      fs.copyFileSync(p, bakPath);
     } catch {}
   }
 
-  if (!overridePathOrDir) cachedLedger = ledger;
+  if (!overridePathOrDir) {
+    const expiredCheck = pruneExpiredLedgerCalls(ledger.calls);
+    pendingInitialCompaction =
+      expiredCheck.prunedCount >= LEDGER_LEGACY_PRUNE_COMPACT_THRESHOLD ||
+      journal.bytes >= LEDGER_JOURNAL_COMPACT_BYTES;
+    cachedLedger = ledger;
+  }
   return ledger;
 }
 
@@ -432,12 +535,41 @@ function savePricingLedger(ledger, overridePathOrDir) {
   }
   const p = getPricingLedgerPath(overridePathOrDir);
   const res = safeWriteJsonSync(p, ledger, {
+    indent: 0,
     validate: (data) => data && typeof data === 'object' && typeof data.calls === 'object'
   });
   if (res.ok) {
-    if (!overridePathOrDir) cachedLedger = ledger;
+    const journalPath = getPricingLedgerJournalPath(p);
+    try {
+      if (fs.existsSync(journalPath)) fs.unlinkSync(journalPath);
+    } catch {}
+    const bakPath = p.replace(/\.json$/i, '') + '.bak.json';
+    try {
+      fs.copyFileSync(p, bakPath);
+    } catch {}
+    if (!overridePathOrDir) {
+      cachedLedger = ledger;
+      pendingInitialCompaction = false;
+      pendingStreamingCalls.clear();
+    }
   }
   return res;
+}
+
+function compactPricingLedger(ledger, overridePathOrDir, options = {}) {
+  if (ledger && ledger.__corrupted) {
+    return { ok: false, error: '原账本数据已损坏且未从备份恢复，已阻止压缩覆盖' };
+  }
+  const draftCalls = { ...((ledger && ledger.calls) || {}) };
+  pruneExcessSpeedSamples(draftCalls);
+  const { calls: keptCalls, prunedCount } = pruneExpiredLedgerCalls(draftCalls, options.retentionMs);
+  const compacted = {
+    version: (ledger && ledger.version) || '1.0.0',
+    updatedAt: (ledger && ledger.updatedAt) || new Date().toISOString(),
+    calls: keptCalls
+  };
+  const saveRes = savePricingLedger(compacted, overridePathOrDir);
+  return { ...saveRes, compacted: Boolean(saveRes.ok), prunedCount, ledger: compacted };
 }
 
 function createRecordResult(ok, changed, error, phase) {
@@ -470,10 +602,11 @@ function getCallSortTimestamp(rec) {
 }
 
 /**
- * 每个准确模型 ID 最多保留最近 200 条速度样本；超出的只清除速度字段，计费与 token 数据保留不动
+ * 每个准确模型 ID 最多保留最近 200 条速度样本；超出的清除速度字段并返回受影响的 callId 列表
  */
 function pruneExcessSpeedSamples(draftCalls, limit = MAX_SPEED_SAMPLES_PER_MODEL || 200) {
-  if (!draftCalls || typeof draftCalls !== 'object') return false;
+  const prunedIds = [];
+  if (!draftCalls || typeof draftCalls !== 'object') return prunedIds;
   const byModel = new Map();
   for (const [callId, rec] of Object.entries(draftCalls)) {
     if (!rec || !hasSpeedMetrics(rec)) continue;
@@ -482,12 +615,12 @@ function pruneExcessSpeedSamples(draftCalls, limit = MAX_SPEED_SAMPLES_PER_MODEL
     if (!byModel.has(exactId)) byModel.set(exactId, []);
     byModel.get(exactId).push({ callId, ts: getCallSortTimestamp(rec) });
   }
-  let pruned = false;
   for (const entries of byModel.values()) {
     if (entries.length <= limit) continue;
     entries.sort((a, b) => b.ts - a.ts);
     for (let i = limit; i < entries.length; i++) {
-      const rec = draftCalls[entries[i].callId];
+      const id = entries[i].callId;
+      const rec = draftCalls[id];
       if (!rec) continue;
       const copy = { ...rec };
       delete copy.ttftSec;
@@ -495,11 +628,11 @@ function pruneExcessSpeedSamples(draftCalls, limit = MAX_SPEED_SAMPLES_PER_MODEL
       delete copy.durationSec;
       delete copy.tps;
       delete copy.origin;
-      draftCalls[entries[i].callId] = copy;
-      pruned = true;
+      draftCalls[id] = copy;
+      prunedIds.push(id);
     }
   }
-  return pruned;
+  return prunedIds;
 }
 
 function recordModelCalls(newCalls = [], options = {}) {
@@ -519,6 +652,7 @@ function recordModelCalls(newCalls = [], options = {}) {
 
   // 使用独立副本避免在写入磁盘失败前原地修改共享缓存
   const draftCalls = { ...(ledger.calls || {}) };
+  const upsertedCalls = new Map();
   let changed = false;
   let hasFinalUpdate = false;
 
@@ -552,6 +686,7 @@ function recordModelCalls(newCalls = [], options = {}) {
       }
       if (incomingEmail) nextRec.accountEmail = incomingEmail;
       draftCalls[call.callId] = nextRec;
+      upsertedCalls.set(call.callId, nextRec);
       changed = true;
       if (call.status !== 'streaming') hasFinalUpdate = true;
       continue;
@@ -599,13 +734,18 @@ function recordModelCalls(newCalls = [], options = {}) {
         if (!mergedRec.source || mergedRec.source === 'desktop') mergedRec.source = 'ssh';
       }
       draftCalls[call.callId] = mergedRec;
+      upsertedCalls.set(call.callId, mergedRec);
       changed = true;
       if (stateProgressed || call.status !== 'streaming') hasFinalUpdate = true;
     }
   }
 
-  if (pruneExcessSpeedSamples(draftCalls)) {
+  const prunedSpeedIds = pruneExcessSpeedSamples(draftCalls);
+  if (prunedSpeedIds.length > 0) {
     changed = true;
+    for (const id of prunedSpeedIds) {
+      if (draftCalls[id]) upsertedCalls.set(id, draftCalls[id]);
+    }
   }
 
   if (changed) {
@@ -614,38 +754,49 @@ function recordModelCalls(newCalls = [], options = {}) {
       calls: draftCalls,
       updatedAt: new Date().toISOString()
     };
-    const canDebounce =
-      !targetDir &&
-      options.immediate !== true &&
-      !hasFinalUpdate &&
-      Date.now() - lastLedgerFlushAt < STREAMING_LEDGER_MAX_DELAY_MS;
-    if (canDebounce) {
+
+    // 流式中间态仅留内存，待终态到来或退出 flushPricingLedger() 时再落盘
+    if (!targetDir && optsObj.immediate !== true && !hasFinalUpdate) {
       cachedLedger = draftLedger;
-      pendingLedgerDraft = draftLedger;
       cachedTokenHistoryAt = 0;
-      if (!pendingLedgerFlushTimer) {
-        pendingLedgerFlushTimer = setTimeout(() => {
-          pendingLedgerFlushTimer = null;
-          flushPricingLedger();
-        }, STREAMING_LEDGER_DEBOUNCE_MS);
-        if (typeof pendingLedgerFlushTimer.unref === 'function') {
-          pendingLedgerFlushTimer.unref();
-        }
+      for (const [id, rec] of upsertedCalls.entries()) {
+        pendingStreamingCalls.set(id, rec);
       }
       return createRecordResult(true, true);
     }
-    if (!targetDir && pendingLedgerFlushTimer) {
-      clearTimeout(pendingLedgerFlushTimer);
-      pendingLedgerFlushTimer = null;
-      pendingLedgerDraft = null;
-    }
-    const saveRes = savePricingLedger(draftLedger, targetDir);
-    if (!saveRes.ok) {
-      return createRecordResult(false, false, saveRes.error || '保存账本落盘失败', saveRes.phase);
-    }
-    if (!targetDir) {
-      lastLedgerFlushAt = Date.now();
+
+    const p = getPricingLedgerPath(targetDir);
+    const compactThreshold = Number(optsObj.compactThresholdBytes) > 0
+      ? Number(optsObj.compactThresholdBytes)
+      : LEDGER_JOURNAL_COMPACT_BYTES;
+
+    if (!targetDir && pendingInitialCompaction) {
+      const compactRes = compactPricingLedger(draftLedger, targetDir, { retentionMs: optsObj.retentionMs });
+      if (!compactRes.ok) {
+        return createRecordResult(false, false, compactRes.error || '压缩账本落盘失败', compactRes.phase);
+      }
       cachedTokenHistoryAt = 0;
+      return createRecordResult(true, true);
+    }
+
+    const appendRes = appendLedgerJournalCalls(p, upsertedCalls);
+    if (!appendRes.ok) {
+      return createRecordResult(false, false, appendRes.error || '追加账本日志失败', appendRes.phase);
+    }
+
+    if (!targetDir) {
+      for (const id of upsertedCalls.keys()) {
+        pendingStreamingCalls.delete(id);
+      }
+      cachedLedger = draftLedger;
+      cachedTokenHistoryAt = 0;
+    }
+
+    if (appendRes.journalBytes >= compactThreshold) {
+      const compactRes = compactPricingLedger(draftLedger, targetDir, { retentionMs: optsObj.retentionMs });
+      if (!compactRes.ok) {
+        return createRecordResult(false, false, compactRes.error || '压缩账本落盘失败', compactRes.phase);
+      }
     }
   }
 
@@ -2866,8 +3017,11 @@ module.exports = {
   flushPricingLedger,
   loadPricingLedger,
   savePricingLedger,
+  compactPricingLedger,
+  pruneExpiredLedgerCalls,
   setBoundedMap,
   getPricingLedgerPath,
+  getPricingLedgerJournalPath,
   isSyntheticCall,
   quarantineSyntheticCalls,
   getCustomPlanPath,

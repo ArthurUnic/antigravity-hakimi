@@ -60,6 +60,7 @@ const PAYLOAD_FILES = [
   'hakimi-icon-manager.js',
   'hakimi-network.js',
   'hakimi-power-save.js',
+  'hakimi-ssd-mitigation.js',
   'hakimi-window-tabs.js',
   'hakimi-upgrade-helper.js',
   'hakimi-updater.js',
